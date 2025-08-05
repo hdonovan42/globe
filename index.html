@@ -1,0 +1,424 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Interactive 3D Globe with GeoJSON</title>
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            overflow: hidden;
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            background: #0a0a0a;
+        }
+        
+        #container {
+            width: 100vw;
+            height: 100vh;
+        }
+        
+        #country-label {
+            position: absolute;
+            padding: 10px 16px;
+            background: rgba(0, 0, 0, 0.9);
+            color: white;
+            border-radius: 8px;
+            pointer-events: none;
+            display: none;
+            font-size: 14px;
+            z-index: 100;
+            backdrop-filter: blur(10px);
+            border: 1px solid rgba(255, 255, 255, 0.1);
+            box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5);
+        }
+        
+        #loading {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            color: white;
+            font-size: 18px;
+            text-align: center;
+        }
+        
+        #controls {
+            position: absolute;
+            bottom: 20px;
+            left: 20px;
+            color: white;
+            font-size: 12px;
+            opacity: 0.7;
+            background: rgba(0, 0, 0, 0.5);
+            padding: 10px;
+            border-radius: 4px;
+            backdrop-filter: blur(10px);
+        }
+    </style>
+</head>
+<body>
+    <div id="container"></div>
+    <div id="country-label"></div>
+    <div id="loading">Loading globe...</div>
+    <div id="controls">
+        Drag to rotate • Scroll to zoom • Hover countries for info
+    </div>
+    
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script>
+        // Globe configuration
+        const config = {
+            globeRadius: 100,
+            countryHeight: 0.3,
+            highlightColor: 0xffd700,
+            countryColor: 0x3366ff,
+            oceanColor: 0x000522,
+            atmosphereColor: 0x4488ff
+        };
+
+        // Initialize Three.js
+        const scene = new THREE.Scene();
+        const camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 2000);
+        const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.setPixelRatio(window.devicePixelRatio);
+        document.getElementById('container').appendChild(renderer.domElement);
+
+        // Create globe (ocean sphere)
+        const globeGeometry = new THREE.SphereGeometry(config.globeRadius, 64, 64);
+        const globeMaterial = new THREE.MeshPhongMaterial({
+            color: config.oceanColor,
+            emissive: config.oceanColor,
+            emissiveIntensity: 0.1,
+            shininess: 10
+        });
+        const globe = new THREE.Mesh(globeGeometry, globeMaterial);
+        scene.add(globe);
+
+        // Add atmosphere glow
+        const atmosphereGeometry = new THREE.SphereGeometry(config.globeRadius * 1.1, 64, 64);
+        const atmosphereMaterial = new THREE.MeshBasicMaterial({
+            color: config.atmosphereColor,
+            transparent: true,
+            opacity: 0.1,
+            side: THREE.BackSide
+        });
+        const atmosphere = new THREE.Mesh(atmosphereGeometry, atmosphereMaterial);
+        scene.add(atmosphere);
+
+        // Add lights
+        const ambientLight = new THREE.AmbientLight(0x404040, 0.5);
+        scene.add(ambientLight);
+        
+        const directionalLight1 = new THREE.DirectionalLight(0xffffff, 0.8);
+        directionalLight1.position.set(5, 3, 5);
+        scene.add(directionalLight1);
+        
+        const directionalLight2 = new THREE.DirectionalLight(0x8888ff, 0.3);
+        directionalLight2.position.set(-5, -3, -5);
+        scene.add(directionalLight2);
+
+        // Camera setup
+        camera.position.z = 300;
+
+        // Mouse interaction
+        const raycaster = new THREE.Raycaster();
+        const mouse = new THREE.Vector2();
+        let currentCountry = null;
+        let countryMeshes = [];
+        const countryDataMap = new Map();
+
+        // Convert lat/lon to 3D coordinates
+        function latLonToVector3(lat, lon, radius = config.globeRadius) {
+            const phi = (90 - lat) * Math.PI / 180;
+            const theta = (lon + 180) * Math.PI / 180;
+            
+            const x = -radius * Math.sin(phi) * Math.cos(theta);
+            const y = radius * Math.cos(phi);
+            const z = radius * Math.sin(phi) * Math.sin(theta);
+            
+            return new THREE.Vector3(x, y, z);
+        }
+
+        // Convert GeoJSON coordinates to 3D shape
+        function createCountryShape(coordinates, properties) {
+            const shapes = [];
+            
+            // Handle different GeoJSON geometry types
+            if (coordinates.length === 1) {
+                // Simple polygon
+                shapes.push(createPolygonShape(coordinates[0]));
+            } else {
+                // MultiPolygon
+                coordinates.forEach(polygon => {
+                    if (polygon.length > 0) {
+                        shapes.push(createPolygonShape(polygon[0]));
+                    }
+                });
+            }
+            
+            return shapes;
+        }
+
+        // Create a single polygon shape
+        function createPolygonShape(coords) {
+            const shape = new THREE.Shape();
+            const points = [];
+            
+            coords.forEach((coord, index) => {
+                const lon = coord[0];
+                const lat = coord[1];
+                const vec = latLonToVector3(lat, lon, config.globeRadius + config.countryHeight);
+                points.push(vec);
+                
+                // Project to 2D for shape creation (using stereographic projection)
+                const phi = (90 - lat) * Math.PI / 180;
+                const theta = (lon + 180) * Math.PI / 180;
+                const x = Math.sin(phi) * Math.cos(theta);
+                const y = Math.sin(phi) * Math.sin(theta);
+                
+                if (index === 0) {
+                    shape.moveTo(x * 100, y * 100);
+                } else {
+                    shape.lineTo(x * 100, y * 100);
+                }
+            });
+            
+            return { shape, points };
+        }
+
+        // Create country mesh
+        function createCountryMesh(feature) {
+            const group = new THREE.Group();
+            const shapes = createCountryShape(feature.geometry.coordinates, feature.properties);
+            
+            shapes.forEach(({ shape, points }) => {
+                // Create the country surface
+                const geometry = new THREE.ShapeGeometry(shape);
+                
+                // Map vertices to sphere surface
+                const positions = geometry.attributes.position;
+                for (let i = 0; i < positions.count; i++) {
+                    const x = positions.getX(i) / 100;
+                    const y = positions.getY(i) / 100;
+                    
+                    // Convert back to spherical coordinates
+                    const r = Math.sqrt(x * x + y * y);
+                    if (r > 0) {
+                        const theta = Math.atan2(y, x);
+                        const phi = Math.asin(Math.min(1, r));
+                        
+                        const lat = 90 - phi * 180 / Math.PI;
+                        const lon = theta * 180 / Math.PI - 180;
+                        const vec = latLonToVector3(lat, lon, config.globeRadius + config.countryHeight);
+                        
+                        positions.setXYZ(i, vec.x, vec.y, vec.z);
+                    }
+                }
+                
+                geometry.computeVertexNormals();
+                
+                const material = new THREE.MeshPhongMaterial({
+                    color: config.countryColor,
+                    emissive: config.countryColor,
+                    emissiveIntensity: 0.1,
+                    side: THREE.DoubleSide
+                });
+                
+                const mesh = new THREE.Mesh(geometry, material);
+                mesh.userData = feature.properties;
+                group.add(mesh);
+                
+                // Create border lines
+                const lineGeometry = new THREE.BufferGeometry().setFromPoints(points);
+                const lineMaterial = new THREE.LineBasicMaterial({
+                    color: 0x000000,
+                    transparent: true,
+                    opacity: 0.3
+                });
+                const line = new THREE.Line(lineGeometry, lineMaterial);
+                group.add(line);
+            });
+            
+            return group;
+        }
+
+        // Load GeoJSON data
+        async function loadCountries() {
+            try {
+                // For use outside Claude: fetch the GeoJSON file
+                // Make sure custom.geo.json is in the same directory as your HTML file
+                const response = await fetch('custom.geo.json');
+                const geoData = await response.json();
+                
+                // Process each country
+                geoData.features.forEach(feature => {
+                    if (feature.geometry && feature.geometry.type === 'Polygon') {
+                        const countryMesh = createCountryMesh(feature);
+                        scene.add(countryMesh);
+                        countryMeshes.push(countryMesh);
+                        
+                        // Store country data for hover detection
+                        countryMesh.children.forEach(child => {
+                            if (child instanceof THREE.Mesh) {
+                                countryDataMap.set(child, feature.properties);
+                            }
+                        });
+                    }
+                });
+                
+                document.getElementById('loading').style.display = 'none';
+            } catch (error) {
+                console.error('Error loading GeoJSON:', error);
+                document.getElementById('loading').textContent = 'Error loading country data';
+            }
+        }
+
+        // Mouse move handler
+        function onMouseMove(event) {
+            mouse.x = (event.clientX / window.innerWidth) * 2 - 1;
+            mouse.y = -(event.clientY / window.innerHeight) * 2 + 1;
+            
+            raycaster.setFromCamera(mouse, camera);
+            
+            // Check all country meshes
+            const intersects = [];
+            countryMeshes.forEach(group => {
+                group.children.forEach(child => {
+                    if (child instanceof THREE.Mesh) {
+                        const meshIntersects = raycaster.intersectObject(child);
+                        if (meshIntersects.length > 0) {
+                            intersects.push(...meshIntersects);
+                        }
+                    }
+                });
+            });
+            
+            if (intersects.length > 0) {
+                const intersectedMesh = intersects[0].object;
+                const countryData = intersectedMesh.userData;
+                
+                if (countryData && countryData.name !== currentCountry) {
+                    // Reset previous highlight
+                    if (currentCountry) {
+                        resetHighlight();
+                    }
+                    
+                    // Highlight new country
+                    currentCountry = countryData.name;
+                    intersectedMesh.material.color.setHex(config.highlightColor);
+                    intersectedMesh.material.emissive.setHex(config.highlightColor);
+                    intersectedMesh.material.emissiveIntensity = 0.3;
+                    
+                    // Update label
+                    const label = document.getElementById('country-label');
+                    label.innerHTML = `
+                        <strong>${countryData.name}</strong><br>
+                        <small>${countryData.continent}</small>
+                    `;
+                    label.style.display = 'block';
+                    label.style.left = event.clientX + 15 + 'px';
+                    label.style.top = event.clientY - 40 + 'px';
+                }
+            } else {
+                if (currentCountry) {
+                    resetHighlight();
+                    currentCountry = null;
+                    document.getElementById('country-label').style.display = 'none';
+                }
+            }
+        }
+
+        // Reset country highlight
+        function resetHighlight() {
+            countryMeshes.forEach(group => {
+                group.children.forEach(child => {
+                    if (child instanceof THREE.Mesh) {
+                        child.material.color.setHex(config.countryColor);
+                        child.material.emissive.setHex(config.countryColor);
+                        child.material.emissiveIntensity = 0.1;
+                    }
+                });
+            });
+        }
+
+        // Mouse controls for rotation
+        let mouseDown = false;
+        let mouseX = 0;
+        let mouseY = 0;
+        let targetRotationX = 0;
+        let targetRotationY = 0;
+        let rotationX = 0;
+        let rotationY = 0;
+
+        function onMouseDown(event) {
+            mouseDown = true;
+            mouseX = event.clientX;
+            mouseY = event.clientY;
+        }
+
+        function onMouseUp() {
+            mouseDown = false;
+        }
+
+        function onMouseDrag(event) {
+            if (!mouseDown) return;
+            
+            const deltaX = event.clientX - mouseX;
+            const deltaY = event.clientY - mouseY;
+            
+            targetRotationY += deltaX * 0.005;
+            targetRotationX += deltaY * 0.005;
+            
+            mouseX = event.clientX;
+            mouseY = event.clientY;
+        }
+
+        // Zoom controls
+        function onMouseWheel(event) {
+            const delta = event.wheelDelta ? event.wheelDelta : -event.detail;
+            camera.position.z -= delta * 0.1;
+            camera.position.z = Math.max(150, Math.min(500, camera.position.z));
+        }
+
+        // Event listeners
+        window.addEventListener('mousemove', onMouseMove);
+        window.addEventListener('mousedown', onMouseDown);
+        window.addEventListener('mouseup', onMouseUp);
+        window.addEventListener('mousemove', onMouseDrag);
+        window.addEventListener('wheel', onMouseWheel);
+
+        // Handle window resize
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+
+        // Animation loop
+        function animate() {
+            requestAnimationFrame(animate);
+            
+            // Smooth rotation
+            rotationX += (targetRotationX - rotationX) * 0.05;
+            rotationY += (targetRotationY - rotationY) * 0.05;
+            
+            // Auto-rotate when not interacting
+            if (!mouseDown) {
+                targetRotationY += 0.002;
+            }
+            
+            // Apply rotation to scene
+            scene.rotation.x = rotationX;
+            scene.rotation.y = rotationY;
+            
+            renderer.render(scene, camera);
+        }
+
+        // Initialize
+        loadCountries();
+        animate();
+    </script>
+</body>
+</html>
